@@ -8,7 +8,8 @@ set -e
 PLUGIN_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 
 # Executables FPP/fppd will run directly or via scripts/eventScript
-chmod +x "${PLUGIN_DIR}/callbacks.py" "${PLUGIN_DIR}/falconbeatd.py"
+chmod +x "${PLUGIN_DIR}/callbacks.sh" "${PLUGIN_DIR}/callbacks.py" \
+    "${PLUGIN_DIR}/falconbeatd.py"
 chmod +x "${PLUGIN_DIR}/scripts/"*.sh
 
 # Plugin data dir (status.json, control socket, pidfile, secrets).

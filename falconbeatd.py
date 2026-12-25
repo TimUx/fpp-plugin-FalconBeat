@@ -59,12 +59,22 @@ HAS_UNIX = hasattr(socket, "AF_UNIX")
 SOCK_PATH = os.path.join(
     DATADIR, "falconbeatd.sock" if HAS_UNIX else "falconbeatd.port"
 )
+# Events from callbacks.sh: one JSON object per line, never answered.
+FIFO_PATH = os.path.join(DATADIR, "falconbeatd.fifo")
+LIBRARY_PATH = os.path.join(DATADIR, "library.json")
 PID_PATH = os.path.join(DATADIR, "falconbeatd.pid")
 LOCK_PATH = os.path.join(DATADIR, "falconbeatd.lock")
 STATE_PATH = os.path.join(DATADIR, "status.json")
 SECRETS_PATH = os.path.join(DATADIR, "secrets")
 SETTINGS_PATH = os.path.join(CFGDIR, "plugin." + PLUGIN_NAME)
 AUDIO_DIR = os.path.join(DATADIR, "audio")  # extracted video soundtracks
+# Name scheme of files that stay on the server: a digest of the media name and
+# the content, so a changed track gets a new URL (browsers cache /media for an
+# hour) and nobody can fetch the show's music by guessing file names.
+RETAINED_PREFIX = "falconbeat-retained-"
+RETAINED_MEDIA_URL = re.compile(
+    r"/media/falconbeat-retained-[0-9a-f]{64}\.[a-z0-9]+"
+)
 FPP_STATUS_URL = "http://127.0.0.1/api/fppd/status"
 FPP_SYSINFO_URL = "http://127.0.0.1/api/system/info"
 
@@ -99,6 +109,11 @@ DEFAULTS = {
     # trackTimeSeconds). Positive = devices land further into the song —
     # raise it if the audio trails the lights, lower it if it runs ahead.
     "syncOffsetMs": "0",
+    # Leave uploaded audio on the server and upload everything the playlists
+    # use while the player is idle. During a show nothing is then left to
+    # upload — an upload competes with fppd for a single-core board exactly
+    # while a track starts. Off = delete each track after it played.
+    "retainPlaylistAudio": "1",
 }
 
 _settings_cache = {}
@@ -349,6 +364,156 @@ def http_request(method, url, body=None, headers=None, timeout=15):
         req.add_header(k, v)
     with urllib.request.urlopen(req, timeout=timeout) as r:
         return r.status, r.read()
+
+
+def ingest_put(cfg, local_path, stored_name, wrap=None):
+    """PUT file to ingest -> returns public URL devices will fetch.
+    Streams from disk (Content-Length set) so upload memory doesn't
+    scale with file size. wrap(file) may return a throttling reader."""
+    f = open(local_path, "rb")
+    try:
+        status, resp = http_request(
+            "PUT",
+            "%s/media/%s" % (cfg["httpBase"], urllib.parse.quote(stored_name)),
+            body=wrap(f) if wrap else f,
+            headers={
+                "Authorization": "Bearer %s" % cfg["falconbeatToken"],
+                "Content-Type": "application/octet-stream",
+                "Content-Length": str(os.path.getsize(local_path)),
+            },
+            timeout=120,
+        )
+    finally:
+        f.close()
+    if status >= 300:
+        raise RuntimeError("ingest PUT -> HTTP %d: %s" % (status, resp[:200]))
+    stored = stored_name
+    try:
+        stored = json.loads(resp).get("stored", stored_name)
+    except ValueError:
+        pass
+    # Path-only URL: the listener resolves "/media/..." against the
+    # page origin, so devices always fetch through the same ingress
+    # they arrived on — no public-base setting needed.
+    return "/media/%s" % urllib.parse.quote(stored)
+
+
+def retained_name(media_name, path):
+    digest = hashlib.sha256(os.fsencode(media_name) + b"\0")
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(256 * 1024), b""):
+            digest.update(chunk)
+    ext = os.path.splitext(path)[1].lower()
+    return "%s%s%s" % (RETAINED_PREFIX, digest.hexdigest(), ext)
+
+
+def ingest_size(cfg, url):
+    """Size of a stored file on the server, None if it isn't there.
+    Raises OSError when the server can't be asked."""
+    req = urllib.request.Request(cfg["httpBase"] + url, method="HEAD")
+    try:
+        with urllib.request.urlopen(req, timeout=5) as r:
+            return int(r.headers.get("Content-Length") or -1)
+    except urllib.error.HTTPError as e:
+        if e.code in (404, 410):
+            return None
+        raise
+
+
+class PreloadAborted(Exception):
+    pass
+
+
+class ThrottledReader:
+    """File reader for background uploads: capped rate, and it gives up as
+    soon as stop() turns true (a show started)."""
+
+    def __init__(self, f, rate, stop):
+        self._f, self._rate, self._stop = f, rate, stop
+        self._t0 = time.monotonic()
+        self._sent = 0
+
+    def read(self, n=-1):
+        ahead = self._sent / float(self._rate) - (time.monotonic() - self._t0)
+        while ahead > 0 and not self._stop():
+            time.sleep(min(ahead, 0.1))
+            ahead -= 0.1
+        if self._stop():
+            raise PreloadAborted()
+        data = self._f.read(n)
+        self._sent += len(data)
+        return data
+
+
+class MediaLibrary:
+    """What this daemon has stored on the server (library.json), keyed by
+    media name and valid only for the exact local file it was made from."""
+
+    def __init__(self, path):
+        self._path = path
+        self._lock = threading.Lock()
+        self._items = {}
+        self._trash = []  # [httpBase, url] of files nothing refers to anymore
+        try:
+            with open(path) as f:
+                doc = json.load(f)
+            self._items = {k: v for k, v in doc["items"].items()
+                           if v["url"] and v["sig"] and v["bytes"]}
+            self._trash = [t for t in doc["trash"] if len(t) == 2]
+        except (OSError, ValueError, KeyError, TypeError, AttributeError):
+            pass
+
+    @staticmethod
+    def _sig(cfg, src):
+        st = os.stat(src)
+        return [cfg["httpBase"], src, st.st_size, st.st_mtime_ns]
+
+    def names(self):
+        with self._lock:
+            return list(self._items)
+
+    def get(self, cfg, name, src):
+        with self._lock:
+            it = self._items.get(name)
+        return it if it and it.get("sig") == self._sig(cfg, src) else None
+
+    def put(self, name, sig, url, size):
+        with self._lock:
+            old = self._items.get(name)
+            if old and old["url"] != url:
+                self._trash.append([old["sig"][0], old["url"]])
+            self._items[name] = {"sig": sig, "url": url, "bytes": size}
+            self._trash = [t for t in self._trash if t != [sig[0], url]]
+            self._save()
+
+    def forget(self, name, trash=False):
+        """trash: the file is still on the server and has to go."""
+        with self._lock:
+            old = self._items.pop(name, None)
+            if old is None:
+                return
+            if trash:
+                self._trash.append([old["sig"][0], old["url"]])
+            self._save()
+
+    def trash(self, cfg):
+        with self._lock:
+            return [t[1] for t in self._trash if t[0] == cfg["httpBase"]]
+
+    def trashed(self, cfg, url):
+        with self._lock:
+            self._trash = [t for t in self._trash
+                           if t != [cfg["httpBase"], url]]
+            self._save()
+
+    def _save(self):
+        try:
+            tmp = self._path + ".tmp"
+            with open(tmp, "w") as f:
+                json.dump({"items": self._items, "trash": self._trash}, f)
+            os.replace(tmp, self._path)
+        except OSError as e:
+            LOG.warning("library write failed: %s", e)
 
 
 class FalconBeatSession:
@@ -702,37 +867,7 @@ class FalconBeatSession:
             )
 
     def push_file(self, local_path, stored_name):
-        """PUT file to ingest -> returns public URL devices will fetch.
-        Streams from disk (Content-Length set) so upload memory doesn't
-        scale with file size."""
-        ingest = self.cfg["httpBase"]
-        quoted = urllib.parse.quote(stored_name)
-        f = open(local_path, "rb")
-        try:
-            status, resp = self._http(
-                "PUT",
-                "%s/media/%s" % (ingest, quoted),
-                body=f,
-                headers={
-                    "Authorization": "Bearer %s" % self.cfg["falconbeatToken"],
-                    "Content-Type": "application/octet-stream",
-                    "Content-Length": str(os.path.getsize(local_path)),
-                },
-                timeout=120,
-            )
-        finally:
-            f.close()
-        if status >= 300:
-            raise RuntimeError("ingest PUT -> HTTP %d: %s" % (status, resp[:200]))
-        stored = stored_name
-        try:
-            stored = json.loads(resp).get("stored", stored_name)
-        except ValueError:
-            pass
-        # Path-only URL: the listener resolves "/media/..." against the
-        # page origin, so devices always fetch through the same ingress
-        # they arrived on — no public-base setting needed.
-        return "/media/%s" % urllib.parse.quote(stored)
+        return ingest_put(self.cfg, local_path, stored_name)
 
 
 # --------------------------------------------------------------------------
@@ -1012,6 +1147,9 @@ class FalconBeatDaemon:
         self._push_lock = threading.Lock()
         self._reg_lock = threading.Lock()  # serialize register_source checks
         self._pushing = {}  # media_name -> threading.Event (set when done)
+        self._library = MediaLibrary(LIBRARY_PATH)
+        self._upload_lock = threading.Lock()  # one upload at a time
+        self._ensuring = {}  # media_name -> ensure_source() calls in flight
         self._push_errors = {}  # media_name -> last push failure (for waiters)
         self._state_lock = threading.Lock()
         self._np_doc = None  # last nowplaying doc pushed to ingest
@@ -1549,9 +1687,201 @@ class FalconBeatDaemon:
             raise RuntimeError(
                 "audio extraction failed for %s: %s" % (path, e))
 
+    # -- media library / upload ahead of the show --------------------------
+
+    PRELOAD_FIRST_S = 60.0    # let the board finish booting
+    PRELOAD_PERIOD_S = 60.0   # look for new files (a few stat() calls)
+    PRELOAD_RATE = 768 * 1024  # bytes/s
+
+    def _retain(self):
+        return cfg_bool(self.cfg.get("retainPlaylistAudio", "1"))
+
+    def _stored_url(self, media_name, src):
+        """URL of media_name if this very file is on the server, else None.
+        Asks the server: its volume may have been wiped since."""
+        cfg = self.cfg
+        if not self._retain():
+            return None
+        item = self._library.get(cfg, media_name, src)
+        if not item:
+            return None
+        if ingest_size(cfg, item["url"]) == item["bytes"]:
+            return item["url"]
+        self._library.forget(media_name)
+        return None
+
+    def _upload(self, cfg, media_name, src, sub, wrap=None):
+        sig = self._library._sig(cfg, src)
+        upload = self._video_audio(src) if sub == "videos" else src
+        if not self._retain():
+            return ingest_put(cfg, upload, os.path.basename(upload), wrap)
+        size = os.path.getsize(upload)
+        name = retained_name(media_name, upload)
+        url = "/media/" + name
+        # library.json may be gone while the server still has the file.
+        if ingest_size(cfg, url) != size:
+            url = ingest_put(cfg, upload, name, wrap)
+        self._library.put(media_name, sig, url, size)
+        return url
+
+    def _preload_busy(self):
+        """True as soon as the show needs the board (or the uplink)."""
+        return bool(self._playlist_active or self._ensuring
+                    or self._shutdown.is_set())
+
+    @staticmethod
+    def _preload_names():
+        """Media used by any playlist, small playlists (shows) first. Read
+        from disk: cheaper than one API request per playlist."""
+        lists = []
+        base = os.path.join(MEDIADIR, "playlists")
+        try:
+            files = sorted(os.listdir(base))
+        except OSError:
+            return []
+        for fn in files:
+            if not fn.endswith(".json"):
+                continue
+            try:
+                with open(os.path.join(base, fn)) as f:
+                    lists.append(playlist_media_files(json.load(f)))
+            except (OSError, ValueError, AttributeError) as e:
+                LOG.warning("playlist file %s unreadable: %s", fn, e)
+        out = []
+        for names in sorted(lists, key=len):
+            for n in names:
+                if n not in out:
+                    out.append(n)
+        return out
+
+    def _preload_sig(self):
+        """Changes whenever a playlist or a media file does."""
+        sig = [self.cfg.get("httpBase")]
+        base = os.path.join(MEDIADIR, "playlists")
+        paths = [os.path.join(MEDIADIR, "music"),
+                 os.path.join(MEDIADIR, "videos"), base]
+        try:
+            paths += [os.path.join(base, f) for f in sorted(os.listdir(base))]
+        except OSError:
+            pass
+        for p in paths:
+            try:
+                sig.append((p, os.stat(p).st_mtime_ns))
+            except OSError:
+                sig.append((p, None))
+        return sig
+
+    def _preload_pass(self, verify):
+        """Upload what is missing. True when nothing is left to do."""
+        cfg = self.cfg
+        names = self._preload_names()
+        names += [n for n in self._library.names() if n not in names]
+        done = 0
+        for name in names:
+            if self._preload_busy():
+                return False
+            src, sub = find_media_file(name)
+            if not src:
+                # Deleted on the FPP, so it goes from the server as well.
+                self._library.forget(name, trash=True)
+                continue
+            item = self._library.get(cfg, name, src)
+            if item and not verify:
+                continue
+            try:
+                with self._upload_lock:
+                    if self._stored_url(name, src):
+                        continue
+                    if (fpp_status() or {}).get("status_name") != "idle":
+                        return False
+                    self._upload(
+                        cfg, name, src, sub,
+                        lambda f: ThrottledReader(
+                            f, self.PRELOAD_RATE, self._preload_busy))
+                done += 1
+                LOG.info("uploaded ahead: %s", name)
+            except PreloadAborted:
+                LOG.info("upload of %s put off — show running", name)
+                return False
+            except urllib.error.HTTPError as e:
+                # This file is refused; the others may be fine.
+                LOG.warning("upload of %s refused: HTTP %d", name, e.code)
+                if e.code in (401, 403) or e.code >= 500:
+                    return False
+            except OSError as e:
+                self._outage("preload", "upload ahead failed: %s" % e)
+                return False
+            except Exception as e:
+                LOG.warning("upload of %s failed: %s", name, e)
+        self._recovered("preload", "upload ahead works again")
+        self._empty_trash(cfg)
+        if done:
+            LOG.info("uploaded ahead: %d file(s), library complete", done)
+        return True
+
+    def _empty_trash(self, cfg):
+        """Delete replaced versions and tracks removed from the FPP — only
+        files this daemon has put there itself."""
+        for url in self._library.trash(cfg):
+            if self._preload_busy():
+                return
+            if RETAINED_MEDIA_URL.fullmatch(url):
+                try:
+                    http_request(
+                        "DELETE", cfg["httpBase"] + url, headers={
+                            "Authorization":
+                                "Bearer %s" % cfg["falconbeatToken"]})
+                    LOG.info("removed outdated audio %s", url)
+                except OSError as e:
+                    LOG.warning("removing %s failed: %s", url, e)
+                    continue
+            self._library.trashed(cfg, url)
+
+    def _preload_loop(self):
+        try:
+            # On Linux this applies to the calling thread only.
+            os.setpriority(os.PRIO_PROCESS, threading.get_native_id(), 15)
+        except (AttributeError, OSError):
+            pass
+        done_sig = None
+        wait = self.PRELOAD_FIRST_S
+        while not self._shutdown.wait(wait):
+            wait = self.PRELOAD_PERIOD_S
+            try:
+                cfg = load_settings()
+                if (not configured(cfg)
+                        or not cfg_bool(cfg.get("retainPlaylistAudio", "1"))
+                        or self._preload_busy()):
+                    continue
+                sig = self._preload_sig()
+                if sig == done_sig:
+                    continue
+                if (fpp_status() or {}).get("status_name") != "idle":
+                    continue
+                # First complete pass of a run: also ask the server whether
+                # it still has everything.
+                if self._preload_pass(verify=done_sig is None):
+                    done_sig = sig
+            except Exception as e:
+                LOG.warning("upload ahead: %s", e)
+
     def ensure_source(self, media_name):
         """Make sure media_name is uploaded to ingest AND registered on the
         room. Returns the public audioSource URL."""
+        # A background upload stops while anything is in here.
+        with self._push_lock:
+            self._ensuring[media_name] = self._ensuring.get(media_name, 0) + 1
+        try:
+            return self._ensure_source(media_name)
+        finally:
+            with self._push_lock:
+                left = self._ensuring.get(media_name, 1) - 1
+                if left > 0:
+                    self._ensuring[media_name] = left
+                else:
+                    self._ensuring.pop(media_name, None)
+
+    def _ensure_source(self, media_name):
         url = self._pushed.get(media_name)
         if url and url in self._registered:
             return url
@@ -1587,15 +1917,23 @@ class FalconBeatDaemon:
                             "media file %r not found under music/ or "
                             "videos/ (or path refused)" % media_name
                         )
-                    upload = self._video_audio(path) if sub == "videos" \
-                        else path
-                    LOG.info("pushing %s -> ingest", media_name)
-                    url = self._connect().push_file(
-                        upload, os.path.basename(upload)
-                    )
+                    self._connect()
+                    # A background upload lets go within a moment — it
+                    # watches _ensuring. Don't wait for it forever, though.
+                    locked = self._upload_lock.acquire(timeout=10)
+                    try:
+                        url = self._stored_url(media_name, path)
+                        if url:
+                            LOG.info("already on the server: %s", media_name)
+                        else:
+                            LOG.info("pushing %s -> ingest", media_name)
+                            url = self._upload(self.cfg, media_name, path, sub)
+                            LOG.info("pushed: %s", url)
+                    finally:
+                        if locked:
+                            self._upload_lock.release()
                     self._pushed[media_name] = url
                     self._push_errors.pop(media_name, None)
-                    LOG.info("pushed: %s", url)
                 except Exception as e:
                     self._push_errors[media_name] = e
                     raise
@@ -1641,10 +1979,17 @@ class FalconBeatDaemon:
             v = (data or {}).get(tag)
             if v:
                 doc[tag] = v
-        self._set_nowplaying(doc)
+        if not self._retain():
+            self._set_nowplaying(doc)
 
         session = self._connect()
         url = self.ensure_source(media_name)
+        if RETAINED_MEDIA_URL.fullmatch(url):
+            # The listener page looks up cover art and tags by stored name.
+            doc["filename"] = url
+            doc.setdefault("title", os.path.splitext(media_name)[0])
+        if self._retain():
+            self._set_nowplaying(doc)
         pos, _playing = fpp_position_seconds()
         t_sample = time.time()
         t_ev = event_ts or t_sample
@@ -2013,7 +2358,14 @@ class FalconBeatDaemon:
                         pl = pl.get("playlist") or ""
                 entries = fpp_playlist_entries(pl)
                 names = [n for _t, n in entries if n]
-            self._set_queue(entries)
+            with self._pb_lock:
+                self._set_queue(entries)
+                # Without a lead-in the first track's media event comes
+                # before this one. Put the cursor on that track — left at
+                # -1, "next" would be the track already playing, and it
+                # would be pre-scheduled a second time.
+                if self._current_media in self._queue:
+                    self._queue_idx = self._queue.index(self._current_media)
             LOG.info("playlist queue: %d entries%s", len(names),
                      "" if names else " (keys: %s) — lookahead disabled"
                      % ",".join(sorted(data.keys())))
@@ -2097,12 +2449,13 @@ class FalconBeatDaemon:
             for n in names:
                 self._pushed.pop(n, None)
             self._registered.difference_update(urls)
-        if names:
-            # The stored filename comes from the URL, not the media name —
-            # a video entry uploads as its extracted-audio file.
-            self._delete_media_files(
-                [urllib.parse.unquote(u.rsplit("/", 1)[-1]) for u in urls]
-            )
+        # The stored filename comes from the URL, not the media name — a video
+        # entry uploads as its extracted-audio file. Retained files only leave
+        # the room, even after the option was switched off.
+        files = [urllib.parse.unquote(u.rsplit("/", 1)[-1]) for u in urls
+                 if not RETAINED_MEDIA_URL.fullmatch(u)]
+        if names and files:
+            self._delete_media_files(files)
 
     def _delete_media_files(self, names):
         """DELETE evicted files via ingest. Failures go to
@@ -2237,6 +2590,47 @@ class FalconBeatDaemon:
                 target=self._handle_conn, args=(conn,), daemon=True
             ).start()
 
+    def _serve_fifo(self, fd):
+        """Events from callbacks.sh, one JSON object per line."""
+        buf = b""
+        while not self._shutdown.is_set():
+            try:
+                r, _, _ = select.select([fd], [], [], 1.0)
+                if not r:
+                    continue
+                buf += os.read(fd, 65536)
+            except (OSError, ValueError) as e:
+                LOG.warning("event FIFO failed: %s", e)
+                return
+            *lines, buf = buf.split(b"\n")
+            if len(buf) > 1 << 20:
+                buf = b""
+            for line in lines:
+                try:
+                    ev = json.loads(line.decode("utf-8"))
+                except ValueError:
+                    LOG.warning("unreadable event dropped (%d bytes)",
+                                len(line))
+                    continue
+                threading.Thread(
+                    target=self.handle_event, args=(ev,), daemon=True
+                ).start()
+
+    @staticmethod
+    def _open_fifo():
+        """Fresh FIFO — anything left in an old one is history. Opened
+        read+write so it never reports EOF between two callbacks."""
+        if not hasattr(os, "mkfifo"):
+            return None
+        try:
+            if os.path.lexists(FIFO_PATH):
+                os.unlink(FIFO_PATH)
+            os.mkfifo(FIFO_PATH, 0o600)
+            return os.open(FIFO_PATH, os.O_RDWR | os.O_NONBLOCK)
+        except OSError as e:
+            LOG.warning("no event FIFO (%s) — using the socket only", e)
+            return None
+
     def _handle_conn(self, conn):
         try:
             conn.settimeout(5)
@@ -2347,7 +2741,11 @@ class FalconBeatDaemon:
             return 1
 
         with open(PID_PATH, "w") as f:
-            f.write(str(os.getpid()))
+            f.write(str(os.getpid()) + "\n")
+        fifo = self._open_fifo()
+        if fifo is not None:
+            threading.Thread(
+                target=self._serve_fifo, args=(fifo,), daemon=True).start()
 
         LOG.info("falconbeatd started (pid %d), control %s", os.getpid(), SOCK_PATH)
 
@@ -2360,6 +2758,7 @@ class FalconBeatDaemon:
         threading.Thread(target=state_writer, daemon=True).start()
         threading.Thread(target=self._nowplaying_heartbeat, daemon=True).start()
         threading.Thread(target=self._reconcile_loop, daemon=True).start()
+        threading.Thread(target=self._preload_loop, daemon=True).start()
 
         try:
             self._serve_control(srv)
@@ -2377,7 +2776,7 @@ class FalconBeatDaemon:
                 self.session.close()
             self._write_state(force=True)
             srv.close()
-            for p in (SOCK_PATH, PID_PATH):
+            for p in (FIFO_PATH, SOCK_PATH, PID_PATH):
                 try:
                     os.unlink(p)
                 except OSError:

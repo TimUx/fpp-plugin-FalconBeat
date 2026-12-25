@@ -8,7 +8,9 @@ pip installs are system-wide across plugins).
 
 ## Layout
 
-- `callbacks.py` — fppd entry point, keep it FAST (fppd waitpid()s on it)
+- `callbacks.sh` — fppd entry point, keep it FAST (fppd waitpid()s on it):
+  builtins only, writes the event to the daemon's FIFO from a background child
+- `callbacks.py` — slow path behind it (daemon down, lifecycle)
 - `falconbeatd.py` — the daemon: MiniWS client + FalconBeat session + control socket
 - `js/qrcode.js` — vendored qrcode-generator (MIT © Kazuhiko Arase) for the
   signage QR on the config page; FPP auto-includes plugin `js/` files on
@@ -23,7 +25,8 @@ pip installs are system-wide across plugins).
 
 ## FPP callback contract (verified in fpp src/Plugins.cpp)
 
-- fppd probes `callbacks{,.sh,.pl,.php,.py}` — `callbacks.py` is used.
+- fppd probes `callbacks{,.sh,.pl,.php,.py}` — `callbacks.sh` is used
+  (it wins over `callbacks.py`).
 - `callbacks.py --list` → `media,playlist,lifecycle` (10s answer timeout).
 - `--type media --data '<json>'` — media JSON: `{type: both|media|
   sequence|pause|video|event, Sequence, Media, <id3 tags>}`. Blocking —
@@ -170,6 +173,14 @@ writes — never a query string (proxy access logs would capture it).
   sample's offset.
 - Room→source bindings are in-memory only → re-run `upload/complete` after
   any server restart (daemon does this on every (re)connect).
+
+- Media library (`retainPlaylistAudio`, default on): `library.json` maps media
+  name -> stored file, valid only for the same path+size+mtime, and every use
+  is confirmed with a HEAD. `_preload_loop` fills it only while fppd is idle,
+  throttled and niced; `_preload_busy()` aborts a running upload as soon as a
+  playlist starts or `ensure_source()` is entered. Never hash, transcode or
+  upload ahead during a show — on one core that is what makes lights stutter.
+- Only files listed in `library.json` are ever deleted by the cleanup.
 
 ## Daemon ops notes (§ guidelines compliance)
 
