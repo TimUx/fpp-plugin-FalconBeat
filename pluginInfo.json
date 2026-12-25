@@ -1,13 +1,13 @@
 {
     "repoName": "fpp-plugin-FalconBeat",
-    "name": "FalconBeat",
-    "author": "GraphicHealer",
+    "name": "FalconBeat (TimUx fork)",
+    "author": "GraphicHealer, fork by TimUx",
     "description": "A self-hosted way to play your show's audio on visitors' devices, in sync with the lights using a FalconBeat server.",
-    "homeURL": "https://github.com/GraphicHealer/fpp-plugin-FalconBeat",
-    "iconURL": "https://raw.githubusercontent.com/GraphicHealer/fpp-plugin-FalconBeat/master/icon.png",
-    "srcURL": "https://github.com/GraphicHealer/fpp-plugin-FalconBeat.git",
-    "bugURL": "https://github.com/GraphicHealer/fpp-plugin-FalconBeat/issues",
-    "documentation": "https://github.com/GraphicHealer/fpp-plugin-FalconBeat/blob/master/README.md",
+    "homeURL": "https://github.com/TimUx/fpp-plugin-FalconBeat",
+    "iconURL": "https://raw.githubusercontent.com/TimUx/fpp-plugin-FalconBeat/master/icon.png",
+    "srcURL": "https://github.com/TimUx/fpp-plugin-FalconBeat.git",
+    "bugURL": "https://github.com/TimUx/fpp-plugin-FalconBeat/issues",
+    "documentation": "https://github.com/TimUx/fpp-plugin-FalconBeat/blob/master/README.md",
     "allowUpdates": 1,
     "releaseNotesStyle": "gitHistory",
     "privacy": {
@@ -16,7 +16,7 @@
             {
                 "to": "the FalconBeat server you configure",
                 "what": "audio files (incl. video soundtracks), playback commands, show info, server token",
-                "why": "to let visitors' devices play the show audio in sync with the lights",
+                "why": "to let visitors' devices play the show audio in sync with the lights; by default the audio of all playlists is uploaded while the player is idle and stays on that server",
                 "alwaysOn": false
             }
         ],
@@ -30,7 +30,7 @@
             },
             {
                 "kind": "network",
-                "what": "daemon control channel is a unix-domain socket under plugindata (loopback TCP fallback on non-Linux dev hosts) - not reachable off-host"
+                "what": "daemon control channel is a unix-domain socket and a FIFO under plugindata (loopback TCP fallback on non-Linux dev hosts) - not reachable off-host"
             },
             {
                 "kind": "core-settings",
