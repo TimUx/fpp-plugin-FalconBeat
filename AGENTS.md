@@ -251,3 +251,25 @@ per event — no restart needed. Plugin log:
 `logs/plugin-fpp-plugin-FalconBeat.log` (FPP rotates; keep exactly this name).
 Daemon runtime state: `plugindata/fpp-plugin-FalconBeat/{falconbeatd.sock,
 falconbeatd.pid,falconbeatd.lock,status.json,audio/}`.
+
+## Review guidelines
+
+Focus on defects that would disturb a running show, leak the credential or
+lose user data. The sections above are the contract to review against.
+
+- `callbacks.sh` must never block fppd: no network access, no waiting on the
+  daemon, no slow interpreter start in the foreground.
+- No hashing, transcoding or uploading ahead while a playlist is active.
+- `falconbeatToken` stays out of logs, URLs, query strings, `status.json` and
+  `config/plugin.*`; it lives in `plugindata/.../secrets` (0600).
+- The daemon runs as root: every path taken from FPP or the network must pass
+  the existing media-root checks; no shell interpolation of such values.
+- Eviction and cleanup delete only files the plugin itself uploaded, and never
+  the current or next track. Watch for races around `_reg_lock`.
+- `syncOffsetMs` belongs in the playback position only, never in the execute
+  instant as well.
+- `fpp_uninstall.sh` keeps settings and secrets when
+  `FPP_PLUGIN_REINSTALL=1`.
+- Python stays stdlib-only and must run on the python3 of FPP images;
+  `pluginInfo.json` and `settings.json` stay strict JSON.
+- Skip pure style remarks and the vendored `js/qrcode.js`.
